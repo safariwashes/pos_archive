@@ -3,6 +3,10 @@ import os
 import re
 import sys
 import logging
+import hashlib
+from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
+from botocore.exceptions import ClientError
 from typing import Optional, Tuple, Dict, List
 
 import boto3
@@ -19,8 +23,7 @@ ACTIVE_PREFIX = os.getenv("ACTIVE_PREFIX", "kiosks/").strip()
 ARCHIVE_PREFIX = os.getenv("ARCHIVE_PREFIX", "kiosks_archive/").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper().strip()
-
-HEARTBEAT_SOURCE = "pos_archive"
+HEARTBEAT_SOURCE = os.getenv("HEARTBEAT_SOURCE", "pos_archive").strip()
 
 if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL is required")
@@ -56,8 +59,9 @@ def get_conn():
 # =========================================================
 # HELPERS
 # =========================================================
-TENANT_RE = re.compile(r"tenant=([^/]+)/")
-ADDRESS_RE = re.compile(r"address=([^/]+)/")
+TENANT_RE = re.compile(r"tenant=([^/]+)/", re.IGNORECASE)
+ADDRESS_RE = re.compile(r"address=([^/]+)/", re.IGNORECASE)
+LOCATION_RE = re.compile(r"location=([^/]+)/", re.IGNORECASE)
 
 
 def slug_to_address(slug: str) -> str:
@@ -69,22 +73,43 @@ def slug_to_address(slug: str) -> str:
     return slug.strip().lower().replace("-", " ")
 
 
-def parse_tenant_and_address(key: str) -> Tuple[Optional[str], Optional[str]]:
+def parse_key_parts(key: str) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """
+    Returns:
+      tenant_name, address_value, location_code
+
+    Supports:
+      kiosks/tenant=.../address=1004-center-point-pl/file.txt
+      loader/tenant=.../location=FRA/file.txt
+      rtc/tenant=.../address=.../file.txt
+      rtc/tenant=.../location=.../file.txt
+    """
     tenant_match = TENANT_RE.search(key)
     address_match = ADDRESS_RE.search(key)
+    location_match = LOCATION_RE.search(key)
 
     tenant_name = tenant_match.group(1).strip().lower() if tenant_match else None
-    address_slug = address_match.group(1).strip().lower() if address_match else None
-    address_name = slug_to_address(address_slug) if address_slug else None
 
-    return tenant_name, address_name
+    address_value = None
+    if address_match:
+        address_slug = address_match.group(1).strip().lower()
+        address_value = slug_to_address(address_slug)
+
+    location_code = None
+    if location_match:
+        location_code = location_match.group(1).strip().upper()
+
+    return tenant_name, address_value, location_code
 
 
 def list_top_level_tenant_prefixes(bucket: str, active_prefix: str) -> List[str]:
     """
-    Example return:
+    Returns only top-level folders directly under ACTIVE_PREFIX
+    whose name starts with tenant=
+    Example:
       kiosks/tenant=safariexpresswash/
-    Only folders directly under kiosks/ that start with tenant=
+      loader/tenant=safari/
+      rtc/tenant=safari/
     """
     prefixes: List[str] = []
     paginator = s3.get_paginator("list_objects_v2")
@@ -93,7 +118,7 @@ def list_top_level_tenant_prefixes(bucket: str, active_prefix: str) -> List[str]
         for cp in page.get("CommonPrefixes", []):
             prefix = cp["Prefix"]
             remainder = prefix[len(active_prefix):].strip("/")
-            if remainder.startswith("tenant="):
+            if remainder.lower().startswith("tenant="):
                 prefixes.append(prefix)
 
     return prefixes
@@ -113,52 +138,28 @@ def list_objects_under_prefix(bucket: str, prefix: str):
             yield obj
 
 
-def copy_then_delete(bucket: str, src_key: str, dst_key: str):
-    """
-    Copy first. Delete source only after successful copy verification.
-    """
-    log.info("Copying s3://%s/%s -> s3://%s/%s", bucket, src_key, bucket, dst_key)
-
-    s3.copy_object(
-        Bucket=bucket,
-        CopySource={"Bucket": bucket, "Key": src_key},
-        Key=dst_key,
-    )
-
-    src_head = s3.head_object(Bucket=bucket, Key=src_key)
-    dst_head = s3.head_object(Bucket=bucket, Key=dst_key)
-
-    src_size = src_head.get("ContentLength")
-    dst_size = dst_head.get("ContentLength")
-
-    if src_size != dst_size:
-        raise RuntimeError(
-            f"Copy verification failed for {src_key} -> {dst_key}. "
-            f"Source size={src_size}, dest size={dst_size}"
-        )
-
-    log.info("Deleting source s3://%s/%s", bucket, src_key)
-    s3.delete_object(Bucket=bucket, Key=src_key)
-
-
-def get_location_map(conn) -> Dict[str, Tuple[str, str]]:
+def get_location_maps(conn) -> Tuple[Dict[str, Tuple[str, str]], Dict[str, Tuple[str, str]]]:
     """
     Returns:
-      normalized address -> (tenant_id, location_id)
+      address_map[address_or_name] = (tenant_id, location_id)
+      code_map[location_code]      = (tenant_id, location_id)
 
-    Uses locations.address and falls back to locations.name.
+    address_map is for paths containing address=...
+    code_map is for paths containing location=...
     """
     sql = """
         SELECT
             tenant_id::text AS tenant_id,
             location_id::text AS location_id,
             lower(trim(coalesce(address, ''))) AS address_norm,
-            lower(trim(coalesce(name, '')))    AS name_norm
+            lower(trim(coalesce(name, ''))) AS name_norm,
+            upper(trim(coalesce(location_code, ''))) AS location_code_norm
         FROM locations
         WHERE active = true
     """
 
-    mapping: Dict[str, Tuple[str, str]] = {}
+    address_map: Dict[str, Tuple[str, str]] = {}
+    code_map: Dict[str, Tuple[str, str]] = {}
 
     with conn.cursor() as cur:
         cur.execute(sql)
@@ -169,21 +170,45 @@ def get_location_map(conn) -> Dict[str, Tuple[str, str]]:
         location_id = row["location_id"]
 
         if row["address_norm"]:
-            mapping[row["address_norm"]] = (tenant_id, location_id)
+            address_map[row["address_norm"]] = (tenant_id, location_id)
 
-        if row["name_norm"] and row["name_norm"] not in mapping:
-            mapping[row["name_norm"]] = (tenant_id, location_id)
+        if row["name_norm"] and row["name_norm"] not in address_map:
+            address_map[row["name_norm"]] = (tenant_id, location_id)
 
-    return mapping
+        if row["location_code_norm"]:
+            code_map[row["location_code_norm"]] = (tenant_id, location_id)
 
-
-def resolve_location_ids(address_name: Optional[str], location_map: Dict[str, Tuple[str, str]]):
-    if not address_name:
-        return None, None
-    return location_map.get(address_name, (None, None))
+    return address_map, code_map
 
 
-def insert_heartbeat(conn, tenant_id: Optional[str], location_id: Optional[str], source: str = HEARTBEAT_SOURCE):
+def resolve_location_ids(
+    address_value: Optional[str],
+    location_code: Optional[str],
+    address_map: Dict[str, Tuple[str, str]],
+    code_map: Dict[str, Tuple[str, str]],
+) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Resolve location using address first, then location code.
+    """
+    if address_value:
+        found = address_map.get(address_value)
+        if found:
+            return found
+
+    if location_code:
+        found = code_map.get(location_code)
+        if found:
+            return found
+
+    return None, None
+
+
+def insert_heartbeat(
+    conn,
+    tenant_id: Optional[str],
+    location_id: Optional[str],
+    source: str,
+):
     sql = """
         INSERT INTO heartbeat (source, tenant_id, location_id)
         VALUES (%s, %s::uuid, %s::uuid)
@@ -192,91 +217,145 @@ def insert_heartbeat(conn, tenant_id: Optional[str], location_id: Optional[str],
         cur.execute(sql, (source, tenant_id, location_id))
 
 
-# =========================================================
-# MAIN
-# =========================================================
+# V2: safe copy-only rollout; deletion intentionally gated until ingestion is verified.
+def flag(name, default='false'):
+    value = os.getenv(name, default).strip().lower()
+    if value not in ('true', 'false', '1', '0'):
+        raise ValueError(f'Invalid boolean: {name}')
+    return value in ('true', '1')
+
+DRY_RUN = flag('ARCHIVE_DRY_RUN', 'true')
+DELETE_SOURCE = flag('ARCHIVE_DELETE_SOURCE')
+BUSINESS_TZ = ZoneInfo(os.getenv('ARCHIVE_TIMEZONE', 'America/Chicago'))
+MIN_AGE = int(os.getenv('ARCHIVE_MIN_AGE_MINUTES', '60'))
+MAX_BYTES = int(os.getenv('ARCHIVE_MAX_BYTES', str(64 * 1024 * 1024)))
+PATTERNS = {
+    'kiosks/': r'Transaction[ _-]*(\d{2}-\d{2}-\d{2})\.txt$',
+    'loader/': r'(?:ControllerLog|TransactionLog)[ _-]*(\d{2}-\d{2}-\d{2})\.txt$',
+    'rtc/': r'Log[ _-]*(\d{2}-\d{2}-\d{2})\.xml$',
+}
+
+def eligible(obj, now):
+    match = re.search(PATTERNS[ACTIVE_PREFIX], obj['Key'].rsplit('/', 1)[-1], re.I)
+    if not match:
+        return False
+    try:
+        business_date = datetime.strptime(match.group(1), '%m-%d-%y').date()
+    except ValueError:
+        return False
+    return (business_date < now.astimezone(BUSINESS_TZ).date()
+            and now - obj['LastModified'] >= timedelta(minutes=MIN_AGE))
+
+
+def head_or_none(key):
+    try:
+        return s3.head_object(Bucket=S3_BUCKET, Key=key)
+    except ClientError as exc:
+        if exc.response['Error']['Code'] in ('404', 'NoSuchKey', 'NotFound'):
+            return None
+        raise
+
+
+def identity(head):
+    return tuple(head.get(k) for k in ('ETag', 'VersionId', 'ContentLength', 'LastModified'))
+
+
+def read_snapshot(key, head):
+    if not 0 < head['ContentLength'] <= MAX_BYTES:
+        raise RuntimeError('Empty or oversized object; retained for review')
+    args = dict(Bucket=S3_BUCKET, Key=key, IfMatch=head['ETag'])
+    if head.get('VersionId'):
+        args['VersionId'] = head['VersionId']
+    response = s3.get_object(**args)
+    body = response['Body']
+    try:
+        data = body.read(MAX_BYTES + 1)
+    finally:
+        body.close()
+    if len(data) != head['ContentLength']:
+        raise RuntimeError('Snapshot size mismatch')
+    return data
+
+
+def archive_one(obj, dst, now):
+    src = obj['Key']
+    current = head_or_none(src)
+    if current is None:
+        raise RuntimeError('Source disappeared')
+    if (current['ETag'] != obj['ETag'] or current['ContentLength'] != obj['Size']
+            or current['LastModified'] != obj['LastModified']):
+        raise RuntimeError('Source changed since listing')
+    data = read_snapshot(src, current)
+    digest = hashlib.sha256(data).hexdigest()
+    existing = head_or_none(dst)
+    if existing is None:
+        if DRY_RUN:
+            log.info('WOULD_COPY %s -> %s', src, dst)
+            return 'planned'
+        # Atomic create-only write: never overwrite an archive, even on a race.
+        s3.put_object(Bucket=S3_BUCKET, Key=dst, Body=data,
+                      IfNoneMatch='*', Metadata={'sha256': digest},
+                      ContentType=current.get('ContentType', 'application/octet-stream'))
+        result = 'copied'
+    else:
+        result = 'matched'
+    archived = head_or_none(dst)
+    if archived is None or archived['ContentLength'] != len(data):
+        raise RuntimeError('Archive missing or size conflict; source retained')
+    if hashlib.sha256(read_snapshot(dst, archived)).hexdigest() != digest:
+        raise RuntimeError('Archive content conflict; both objects retained')
+    latest = head_or_none(src)
+    if latest is None or identity(latest) != identity(current):
+        raise RuntimeError('Source changed during archive; source retained')
+    log.info('%s %s SHA256=%s source_retained=true', result.upper(), src, digest)
+    return result
+
+
 def main():
-    log.info("Starting archive job")
-    log.info("Bucket=%s | active=%s | archive=%s", S3_BUCKET, ACTIVE_PREFIX, ARCHIVE_PREFIX)
-
-    moved_count = 0
-    heartbeat_done = set()
-
+    if DELETE_SOURCE:
+        raise RuntimeError('Deletion not available in this rollout: ingestion validation required')
+    if ACTIVE_PREFIX not in PATTERNS or ACTIVE_PREFIX == ARCHIVE_PREFIX or ARCHIVE_PREFIX.startswith(ACTIVE_PREFIX) or ACTIVE_PREFIX.startswith(ARCHIVE_PREFIX):
+        raise RuntimeError('Unsafe or unsupported prefix configuration')
+    if MIN_AGE < 60 or MAX_BYTES <= 0:
+        raise RuntimeError('Invalid archive safety limits')
+    if not DRY_RUN and 'IfNoneMatch' not in s3.meta.service_model.operation_model('PutObject').input_shape.members:
+        raise RuntimeError('Upgrade boto3/botocore: conditional PutObject required')
+    now = datetime.now(timezone.utc)
+    counts = dict(copied=0, matched=0, planned=0, skipped=0, failed=0)
+    resolved = set()
+    unresolved = False
+    log.info('Archive V2 dry_run=%s active=%s archive=%s timezone=%s', DRY_RUN, ACTIVE_PREFIX, ARCHIVE_PREFIX, BUSINESS_TZ)
     with get_conn() as conn:
-        location_map = get_location_map(conn)
-
-        tenant_prefixes = list_top_level_tenant_prefixes(S3_BUCKET, ACTIVE_PREFIX)
-        log.info("Found %d tenant folder(s)", len(tenant_prefixes))
-
-        # If no tenant folders found, still insert one heartbeat with null tenant/location
-        if not tenant_prefixes:
-            insert_heartbeat(conn, None, None, HEARTBEAT_SOURCE)
-            conn.commit()
-            log.info("No tenant folders found. Heartbeat inserted with null tenant/location.")
-            return
-
-        for tenant_prefix in tenant_prefixes:
-            log.info("Processing tenant folder: %s", tenant_prefix)
-
-            files_in_this_prefix = 0
-            prefix_had_resolved_location = False
-            prefix_heartbeat_written = False
-
-            for obj in list_objects_under_prefix(S3_BUCKET, tenant_prefix):
-                src_key = obj["Key"]
-                files_in_this_prefix += 1
-
-                if not src_key.startswith(ACTIVE_PREFIX):
-                    log.warning("Skipping unexpected key: %s", src_key)
+        address_map, code_map = get_location_maps(conn)
+        for prefix in list_top_level_tenant_prefixes(S3_BUCKET, ACTIVE_PREFIX):
+            for obj in list_objects_under_prefix(S3_BUCKET, prefix):
+                src = obj['Key']
+                if not eligible(obj, now):
+                    counts['skipped'] += 1
                     continue
-
-                relative_key = src_key[len(ACTIVE_PREFIX):]
-                dst_key = f"{ARCHIVE_PREFIX}{relative_key}"
-
-                tenant_name, address_name = parse_tenant_and_address(src_key)
-                tenant_id, location_id = resolve_location_ids(address_name, location_map)
-
-                if tenant_id and location_id:
-                    prefix_had_resolved_location = True
-
+                dst = ARCHIVE_PREFIX + src[len(ACTIVE_PREFIX):]
                 try:
-                    # archive all files found
-                    copy_then_delete(S3_BUCKET, src_key, dst_key)
-                    moved_count += 1
-
-                    # one heartbeat per resolved tenant/location per run
-                    hb_key = (tenant_id, location_id)
-                    if tenant_id and location_id and hb_key not in heartbeat_done:
-                        insert_heartbeat(conn, tenant_id, location_id, HEARTBEAT_SOURCE)
-                        heartbeat_done.add(hb_key)
-                        prefix_heartbeat_written = True
-                        log.info(
-                            "Heartbeat inserted for tenant_id=%s, location_id=%s",
-                            tenant_id, location_id
-                        )
-
-                    conn.commit()
-
-                except Exception as e:
-                    conn.rollback()
-                    log.exception("Failed processing %s: %s", src_key, e)
-
-            # If folder existed but had no files, or no resolved location was found,
-            # still insert one heartbeat for the run.
-            if files_in_this_prefix == 0 or (not prefix_had_resolved_location and not prefix_heartbeat_written):
-                try:
-                    insert_heartbeat(conn, None, None, HEARTBEAT_SOURCE)
-                    conn.commit()
-                    log.info(
-                        "Heartbeat inserted with null tenant/location for tenant folder %s",
-                        tenant_prefix
-                    )
-                except Exception as e:
-                    conn.rollback()
-                    log.exception("Failed to insert fallback heartbeat for %s: %s", tenant_prefix, e)
-
-    log.info("Archive job complete. Files moved=%d", moved_count)
+                    result = archive_one(obj, dst, now)
+                    counts[result] += 1
+                    tenant, address, code = parse_key_parts(src)
+                    ids = resolve_location_ids(address, code, address_map, code_map)
+                    if all(ids):
+                        resolved.add(ids)
+                    else:
+                        unresolved = True
+                        log.warning('Unresolved location: %s', src)
+                except Exception:
+                    counts['failed'] += 1
+                    log.exception('Archive failed: %s', src)
+        if not DRY_RUN and not counts['failed']:
+            for tenant_id, location_id in sorted(resolved):
+                insert_heartbeat(conn, tenant_id, location_id, HEARTBEAT_SOURCE)
+            if unresolved or not resolved:
+                insert_heartbeat(conn, None, None, HEARTBEAT_SOURCE)
+            conn.commit()
+    log.info('Archive summary: %s', counts)
+    return 1 if counts['failed'] else 0
 
 
-if __name__ == "__main__":
-    main()
+if __name__ == '__main__':
+    sys.exit(main())
