@@ -285,16 +285,18 @@ def main():
     counts = dict(copied=0, matched=0, planned=0, skipped=0, failed=0)
     resolved = set()
     unresolved = False
-    log.info('Common archive V3 (copy-only) dry_run=%s active=%s archive=%s timezone=%s', DRY_RUN, ACTIVE_PREFIX, ARCHIVE_PREFIX, BUSINESS_TZ)
+    log.info('Common archive V4 (copy-only) dry_run=%s active=%s archive=%s timezone=%s', DRY_RUN, ACTIVE_PREFIX, ARCHIVE_PREFIX, BUSINESS_TZ)
     with get_conn() as conn:
         location_rows = get_location_maps(conn)
         for prefix in list_top_level_tenant_prefixes(S3_BUCKET, ACTIVE_PREFIX):
             for obj in list_objects_under_prefix(S3_BUCKET, prefix):
                 src = obj['Key']
-                if not eligible(obj, now):
+                # Ignore housekeeping and unrelated objects for location discovery.
+                relative = src[len(ACTIVE_PREFIX):]
+                if (any(part.startswith('_') for part in relative.split('/'))
+                        or not re.search(PATTERNS[ACTIVE_PREFIX], src.rsplit('/', 1)[-1], re.I)):
                     counts['skipped'] += 1
                     continue
-                dst = ARCHIVE_PREFIX + src[len(ACTIVE_PREFIX):]
                 try:
                     ids = resolve_location_ids(src, location_rows)
                     if not all(ids):
@@ -302,22 +304,27 @@ def main():
                         counts['skipped'] += 1
                         unresolved = True
                         continue
+                    resolved.add(ids)
+                    if not eligible(obj, now):
+                        counts['skipped'] += 1
+                        continue
+                    dst = ARCHIVE_PREFIX + relative
                     result = archive_one(obj, dst, now)
                     counts[result] += 1
-                    if all(ids):
-                        resolved.add(ids)
-                    else:
-                        unresolved = True
-                        log.warning('Unresolved location: %s', src)
                 except Exception:
                     counts['failed'] += 1
                     log.exception('Archive failed: %s', src)
-        if not DRY_RUN and not counts['failed'] and not unresolved:
+        if DRY_RUN:
+            log.info('Heartbeat suppressed: dry run; resolved_locations=%s', len(resolved))
+        elif counts['failed'] or unresolved:
+            log.warning('Heartbeat suppressed: archive failure or unresolved location')
+        elif not resolved:
+            log.warning('No heartbeat: no locations discovered from recognized files')
+        else:
             for tenant_id, location_id in sorted(resolved):
                 insert_heartbeat(conn, tenant_id, location_id, HEARTBEAT_SOURCE)
-            if unresolved or not resolved:
-                log.warning('No heartbeat for unresolved or unprocessed locations')
             conn.commit()
+            log.info('Heartbeat committed: source=%s locations=%s', HEARTBEAT_SOURCE, len(resolved))
     log.info('Archive summary: %s', counts)
     return 1 if counts['failed'] or unresolved else 0
 
