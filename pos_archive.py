@@ -23,7 +23,7 @@ ACTIVE_PREFIX = os.getenv("ACTIVE_PREFIX", "kiosks/").strip()
 ARCHIVE_PREFIX = os.getenv("ARCHIVE_PREFIX", "kiosks_archive/").strip()
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper().strip()
-HEARTBEAT_SOURCE = os.getenv("HEARTBEAT_SOURCE", "pos_archive").strip()
+HEARTBEAT_SOURCE = os.getenv("HEARTBEAT_SOURCE", {"kiosks/": "pos_archive", "loader/": "loader_archive", "rtc/": "rtc_archive"}.get(ACTIVE_PREFIX.rstrip("/")+"/", "unknown")).strip()
 
 if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL is required")
@@ -138,68 +138,27 @@ def list_objects_under_prefix(bucket: str, prefix: str):
             yield obj
 
 
-def get_location_maps(conn) -> Tuple[Dict[str, Tuple[str, str]], Dict[str, Tuple[str, str]]]:
-    """
-    Returns:
-      address_map[address_or_name] = (tenant_id, location_id)
-      code_map[location_code]      = (tenant_id, location_id)
-
-    address_map is for paths containing address=...
-    code_map is for paths containing location=...
-    """
-    sql = """
-        SELECT
-            tenant_id::text AS tenant_id,
-            location_id::text AS location_id,
-            lower(trim(coalesce(address, ''))) AS address_norm,
-            lower(trim(coalesce(name, ''))) AS name_norm,
-            upper(trim(coalesce(location_code, ''))) AS location_code_norm
-        FROM locations
-        WHERE active = true
-    """
-
-    address_map: Dict[str, Tuple[str, str]] = {}
-    code_map: Dict[str, Tuple[str, str]] = {}
-
+def get_location_maps(conn):
     with conn.cursor() as cur:
-        cur.execute(sql)
-        rows = cur.fetchall()
-
-    for row in rows:
-        tenant_id = row["tenant_id"]
-        location_id = row["location_id"]
-
-        if row["address_norm"]:
-            address_map[row["address_norm"]] = (tenant_id, location_id)
-
-        if row["name_norm"] and row["name_norm"] not in address_map:
-            address_map[row["name_norm"]] = (tenant_id, location_id)
-
-        if row["location_code_norm"]:
-            code_map[row["location_code_norm"]] = (tenant_id, location_id)
-
-    return address_map, code_map
+        cur.execute("""SELECT t.tenant_slug, t.tenant_id::text AS tenant_id,
+            l.location_id::text AS location_id, l.location_code, l.address
+            FROM tenants t JOIN locations l ON t.tenant_id=l.tenant_id
+            WHERE t.active IS TRUE AND l.active IS TRUE""")
+        return cur.fetchall()
 
 
-def resolve_location_ids(
-    address_value: Optional[str],
-    location_code: Optional[str],
-    address_map: Dict[str, Tuple[str, str]],
-    code_map: Dict[str, Tuple[str, str]],
-) -> Tuple[Optional[str], Optional[str]]:
-    """
-    Resolve location using address first, then location code.
-    """
-    if address_value:
-        found = address_map.get(address_value)
-        if found:
-            return found
-
-    if location_code:
-        found = code_map.get(location_code)
-        if found:
-            return found
-
+def resolve_location_ids(key, rows):
+    tenant, address, code = parse_key_parts(key)
+    # Explicit compatibility mapping for the observed Safari legacy kiosk layout.
+    if ACTIVE_PREFIX == 'kiosks/' and tenant == 'safariexpresswash':
+        tenant = 'safari'
+        code = {'1004 center point pl': 'FRA',
+                '306 white bridge pike': 'NSH'}.get(address)
+    matches = [r for r in rows if str(r['tenant_slug']).lower() == tenant
+               and ((code and str(r['location_code']).upper() == code)
+                    or (not code and address and str(r['address'] or '').strip().lower() == address))]
+    if len(matches) == 1:
+        return matches[0]['tenant_id'], matches[0]['location_id']
     return None, None
 
 
@@ -232,15 +191,17 @@ MAX_BYTES = int(os.getenv('ARCHIVE_MAX_BYTES', str(64 * 1024 * 1024)))
 PATTERNS = {
     'kiosks/': r'Transaction[ _-]*(\d{2}-\d{2}-\d{2})\.txt$',
     'loader/': r'(?:ControllerLog|TransactionLog)[ _-]*(\d{2}-\d{2}-\d{2})\.txt$',
-    'rtc/': r'Log[ _-]*(\d{2}-\d{2}-\d{2})\.xml$',
+    'rtc/': r'^xmlInterfaceLog[^/]*?-(\d{8})-\d{6}(?:-[0-9a-f]+)?\.html$',
 }
 
 def eligible(obj, now):
+    if any(part.startswith('_') for part in obj['Key'][len(ACTIVE_PREFIX):].split('/')):
+        return False
     match = re.search(PATTERNS[ACTIVE_PREFIX], obj['Key'].rsplit('/', 1)[-1], re.I)
     if not match:
         return False
     try:
-        business_date = datetime.strptime(match.group(1), '%m-%d-%y').date()
+        business_date = datetime.strptime(match.group(1), '%Y%m%d' if ACTIVE_PREFIX == 'rtc/' else '%m-%d-%y').date()
     except ValueError:
         return False
     return (business_date < now.astimezone(BUSINESS_TZ).date()
@@ -314,7 +275,7 @@ def archive_one(obj, dst, now):
 def main():
     if DELETE_SOURCE:
         raise RuntimeError('Deletion not available in this rollout: ingestion validation required')
-    if ACTIVE_PREFIX not in PATTERNS or ACTIVE_PREFIX == ARCHIVE_PREFIX or ARCHIVE_PREFIX.startswith(ACTIVE_PREFIX) or ACTIVE_PREFIX.startswith(ARCHIVE_PREFIX):
+    if ACTIVE_PREFIX not in PATTERNS or ARCHIVE_PREFIX != ACTIVE_PREFIX.rstrip('/') + '_archive/':
         raise RuntimeError('Unsafe or unsupported prefix configuration')
     if MIN_AGE < 60 or MAX_BYTES <= 0:
         raise RuntimeError('Invalid archive safety limits')
@@ -324,9 +285,9 @@ def main():
     counts = dict(copied=0, matched=0, planned=0, skipped=0, failed=0)
     resolved = set()
     unresolved = False
-    log.info('Archive V2 dry_run=%s active=%s archive=%s timezone=%s', DRY_RUN, ACTIVE_PREFIX, ARCHIVE_PREFIX, BUSINESS_TZ)
+    log.info('Common archive V3 (copy-only) dry_run=%s active=%s archive=%s timezone=%s', DRY_RUN, ACTIVE_PREFIX, ARCHIVE_PREFIX, BUSINESS_TZ)
     with get_conn() as conn:
-        address_map, code_map = get_location_maps(conn)
+        location_rows = get_location_maps(conn)
         for prefix in list_top_level_tenant_prefixes(S3_BUCKET, ACTIVE_PREFIX):
             for obj in list_objects_under_prefix(S3_BUCKET, prefix):
                 src = obj['Key']
@@ -335,10 +296,14 @@ def main():
                     continue
                 dst = ARCHIVE_PREFIX + src[len(ACTIVE_PREFIX):]
                 try:
+                    ids = resolve_location_ids(src, location_rows)
+                    if not all(ids):
+                        log.warning('Unmapped location; retaining source: %s', src)
+                        counts['skipped'] += 1
+                        unresolved = True
+                        continue
                     result = archive_one(obj, dst, now)
                     counts[result] += 1
-                    tenant, address, code = parse_key_parts(src)
-                    ids = resolve_location_ids(address, code, address_map, code_map)
                     if all(ids):
                         resolved.add(ids)
                     else:
@@ -347,14 +312,14 @@ def main():
                 except Exception:
                     counts['failed'] += 1
                     log.exception('Archive failed: %s', src)
-        if not DRY_RUN and not counts['failed']:
+        if not DRY_RUN and not counts['failed'] and not unresolved:
             for tenant_id, location_id in sorted(resolved):
                 insert_heartbeat(conn, tenant_id, location_id, HEARTBEAT_SOURCE)
             if unresolved or not resolved:
-                insert_heartbeat(conn, None, None, HEARTBEAT_SOURCE)
+                log.warning('No heartbeat for unresolved or unprocessed locations')
             conn.commit()
     log.info('Archive summary: %s', counts)
-    return 1 if counts['failed'] else 0
+    return 1 if counts['failed'] or unresolved else 0
 
 
 if __name__ == '__main__':
